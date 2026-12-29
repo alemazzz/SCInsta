@@ -11,12 +11,12 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: main
           submodules: recursive
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: theos/theos
           path: theos
@@ -37,7 +37,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         id: sdk
         with:
           path: theos/sdks
@@ -60,6 +60,18 @@ jobs:
         run: |
           sed -i 's|modules/flexing|modules/FLEXing|g' Makefile
           sed -i 's/libflex\.dylib/libFLEX.dylib/g' build.sh
+          # Supply the availability check missing from the Linux compiler runtime.
+          cat > src/LinuxAvailability.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          __attribute__((visibility("hidden")))
+          int __isOSVersionAtLeast(int major, int minor, int patch) {
+              NSOperatingSystemVersion version = {major, minor, patch};
+              return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:version];
+          }
+          EOF
+          cp src/LinuxAvailability.m modules/FLEXing/libflex/FLEX/Classes/
+          cp src/LinuxAvailability.m modules/FLEXing/
+          sed -i '/_FILES =/s/$/ LinuxAvailability.m/' modules/FLEXing/Makefile
           ./build.sh sideload
           unzip -tq packages/SCInsta-sideloaded.ipa
           unzip -Z1 packages/SCInsta-sideloaded.ipa | grep '/SCInsta.dylib$'
