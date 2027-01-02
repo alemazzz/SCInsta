@@ -1,6 +1,11 @@
 // Embedded verbatim in ProfileArchive.xm. Keep in sync with tests/archive.test.js.
 R"SCI(
-(async function* archive(name, request) {
+(function* archive(name, pk) {
+  function* request(path) {
+    const reply = yield {request:path};
+    if (reply.failure) throw Object.assign(Error(reply.failure),{fatal:reply.fatal});
+    return reply;
+  }
   const validID = v => typeof v === "string" && /^\d+(?:_\d+)?$/.test(v) ||
     Number.isSafeInteger(v) && v > 0;
   const best = list => Array.isArray(list) && list.filter(x => x?.url)
@@ -28,19 +33,19 @@ R"SCI(
     const image = best(item.image_versions2?.candidates) || item.display_url;
     yield* file(folder+"/"+prefix+id, item.media_type === 8 ? null : isVideo ? video : image, isVideo);
   }
-  const profile = (await request("users/web_profile_info/?username="+encodeURIComponent(name))).data?.user;
-  if (!validID(profile?.id) || profile.username?.toLowerCase() !== name)
+  const profile = (yield* request("users/"+pk+"/info/")).user;
+  if (!validID(pk) || String(profile?.pk_id ?? profile?.pk ?? profile?.id) !== pk || profile.username?.toLowerCase() !== name)
     throw Error("Profilo non verificato. Controlla l’accesso.");
   if (profile.is_private && profile.followed_by_viewer === false && !profile.is_viewer && !profile.is_own_profile)
     yield {info:"Profilo privato • solo contenuti accessibili"};
-  yield* file("Profilo/avatar",profile.profile_pic_url_hd || profile.profile_pic_url);
-  async function* pages(path, key) {
+  yield* file("Profilo/avatar",profile.hd_profile_pic_url_info?.url || best(profile.hd_profile_pic_versions) || profile.profile_pic_url_hd || profile.profile_pic_url);
+  function* pages(path, key, handle) {
     const cursors = new Set();
     let cursor = "";
     do {
-      const page = await request(path+(cursor ? "?max_id="+encodeURIComponent(cursor) : ""));
+      const page = yield* request(path+(cursor ? "?max_id="+encodeURIComponent(cursor) : ""));
       if (!Array.isArray(page[key])) throw Error("Formato non riconosciuto");
-      yield* page[key];
+      for (const item of page[key]) yield* handle(item);
       if (!page.more_available && !page.has_more) break;
       cursor = page.next_max_id;
       if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw Error("Paginazione interrotta");
@@ -53,10 +58,10 @@ R"SCI(
   }
   try {
     let collections = 0;
-    for await (const h of pages("highlights/"+profile.id+"/highlights_tray/","tray")) {
+    yield* pages("highlights/"+pk+"/highlights_tray/","tray",function* (h) {
       collections++;
       const id = String(h?.id || "").replace(/^highlight:/,"");
-      if (!validID(id)) { yield {error:"Raccolta senza ID"}; continue; }
+      if (!validID(id)) { yield {error:"Raccolta senza ID"}; return; }
       const title = String(h.title || "Storie").replace(/[^a-zA-Z0-9_-]+/g,"_").slice(0,48);
       const folder = "Evidenze/"+title+"_"+id;
       const cover = h.cover_media;
@@ -64,23 +69,23 @@ R"SCI(
         best(cover?.image_versions2?.candidates) || h.cover_media_cropped_thumbnail?.url);
       try {
         const key = "highlight:"+id;
-        const data = await request("feed/reels_media/?reel_ids="+encodeURIComponent(key));
+        const data = yield* request("feed/reels_media/?reel_ids="+encodeURIComponent(key));
         const reel = data.reels?.[key] || data.reels_media?.find(r=>r.id===key);
         if (!reel?.items?.length) throw Error("Storie non disponibili");
         for (const item of reel.items) yield* media(folder,item);
         if (reel.media_count > reel.items.length || h.media_count > reel.items.length)
           yield {error:"Raccolta incompleta"};
       } catch(e) { yield* problem(e,title); }
-    }
+    });
     if (profile.highlight_reel_count > collections) yield {error:"Elenco evidenze incompleto"};
   } catch(e) { yield* problem(e,"Evidenze"); }
   try {
     const posts = new Set();
-    for await (const post of pages("feed/user/"+profile.id+"/","items")) {
+    yield* pages("feed/user/"+pk+"/","items",function* (post) {
       posts.add(post?.id || post?.pk);
       yield* media("Post",post);
-    }
-    if (profile.edge_owner_to_timeline_media?.count > posts.size) yield {error:"Elenco post incompleto"};
+    });
+    if ((profile.media_count ?? profile.edge_owner_to_timeline_media?.count) > posts.size) yield {error:"Elenco post incompleto"};
   } catch(e) { yield* problem(e,"Post"); }
 })
 )SCI"

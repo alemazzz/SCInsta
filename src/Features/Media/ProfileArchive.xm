@@ -1,6 +1,40 @@
 #import <UIKit/UIKit.h>
-#import <WebKit/WebKit.h>
+#import <JavaScriptCore/JavaScriptCore.h>
+#import <objc/runtime.h>
+@interface NSObject (SCIInstagramArchive)
+- (id)currentUserPK;
+- (id)toUserDict;
+- (instancetype)initWithURL:(NSURL *)url module:(id)module;
+- (NSUInteger)HTTPMethod;
+- (instancetype)initWithURL:(NSURL *)url HTTPMethod:(NSUInteger)method module:(id)module forceIGAPIHeaders:(BOOL)force;
+- (id)startRequest:(id)request policy:(id)policy completionQueue:(dispatch_queue_t)queue
+      cacheHandler:(id)cache successHandler:(void (^)(id))success failureHandler:(void (^)(id))failure;
+@end
 
+static char SCINetworkKey, SCIPolicyKey;
+@interface SCINetworkRef : NSObject
+@property(nonatomic,weak) id network;
+@end
+@implementation SCINetworkRef
+@end
+
+static void SCIObservePolicy(id network, id policy) {
+    if (!policy || objc_getAssociatedObject(network,&SCIPolicyKey)) return;
+    if ([policy isKindOfClass:NSClassFromString(@"IGRequestPolicy")] &&
+        [policy respondsToSelector:@selector(copyWithZone:)])
+        objc_setAssociatedObject(network,&SCIPolicyKey,policy,OBJC_ASSOCIATION_COPY);
+}
+
+static id SCIField(id object, NSString *field) {
+    @try { return [object valueForKey:field]; }
+    @catch (NSException *exception) { return nil; }
+}
+
+static NSString *SCIIdentifier(id value) {
+    if (![value isKindOfClass:NSString.class] && ![value isKindOfClass:NSNumber.class]) return nil;
+    NSString *number = [value description];
+    return [number rangeOfString:@"^[0-9]{1,24}$" options:NSRegularExpressionSearch].location == NSNotFound ? nil : number;
+}
 static NSString *const SCIFolderKey = @"SCInsta.ProfileArchive.folder";
 static const char *SCIEngine =
 #include "ProfileArchiveJS.hpp"
@@ -19,14 +53,19 @@ static BOOL SCIMediaURL(NSURL *url) {
          [host hasSuffix:@".instagram.com"]);
 }
 
-@interface SCIProfileArchive : UIViewController <UIDocumentPickerDelegate, WKNavigationDelegate, NSURLSessionTaskDelegate>
+@interface SCIProfileArchive : UIViewController <UIDocumentPickerDelegate, NSURLSessionTaskDelegate>
 @property(nonatomic,copy) NSString *name, *issue;
 @property(nonatomic,strong) NSURL *folder;
-@property(nonatomic,strong) WKWebView *web;
+@property(nonatomic,strong) UIActivityIndicatorView *spinner;
+@property(nonatomic,strong) JSContext *context;
+@property(nonatomic,strong) JSValue *iterator;
+@property(nonatomic,strong) id pending;
+@property(nonatomic,weak) id network;
+@property(nonatomic,copy) NSString *profileID, *accountID;
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) NSURLSession *session;
 @property(nonatomic) NSInteger saved, skipped, failed, run;
-@property(nonatomic) BOOL started, running;
+@property(nonatomic) BOOL started;
 @end
 
 @implementation SCIProfileArchive
@@ -41,17 +80,15 @@ static BOOL SCIMediaURL(NSURL *url) {
     self.status.numberOfLines = 0;
     self.status.textAlignment = NSTextAlignmentCenter;
     self.status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    self.web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:[WKWebViewConfiguration new]];
-    self.web.navigationDelegate = self;
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.status,self.web]];
+    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.spinner,self.status]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         [self.status.heightAnchor constraintGreaterThanOrEqualToConstant:65]
@@ -103,15 +140,16 @@ static BOOL SCIMediaURL(NSURL *url) {
 
 - (void)stop {
     self.run++;
-    self.running = NO;
+    if ([self.pending respondsToSelector:@selector(cancel)]) [(NSOperation *)self.pending cancel];
+    self.pending = nil;
+    self.iterator = nil;
+    self.context = nil;
     [self.session invalidateAndCancel];
     self.session = nil;
-    self.web.userInteractionEnabled = YES;
+
 }
 - (void)closeArchive {
     [self stop];
-    [self.web stopLoading];
-    self.web.navigationDelegate = nil;
     [self.folder stopAccessingSecurityScopedResource];
     self.folder = nil;
     [self dismissViewControllerAnimated:YES completion:nil];
@@ -126,91 +164,113 @@ static BOOL SCIMediaURL(NSURL *url) {
     [self showStatus:message];
     UIBarButtonItem *retry = [[UIBarButtonItem alloc] initWithTitle:@"Riprova"
         style:UIBarButtonItemStylePlain target:self action:@selector(loadProfile)];
-    UIBarButtonItem *login = [[UIBarButtonItem alloc] initWithTitle:@"Accedi"
-        style:UIBarButtonItemStylePlain target:self action:@selector(login)];
-    self.navigationItem.rightBarButtonItems = @[retry,login];
+    self.navigationItem.rightBarButtonItem = retry;
+    [self.spinner stopAnimating];
 }
-- (void)login {
-    [self.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.instagram.com/accounts/login/"]]];
-}
+
 - (void)loadProfile {
     [self stop];
     self.saved = self.failed = self.skipped = 0;
     self.issue = nil;
-    self.status.text = @"Apertura di Instagram…\nSe richiesto, accedi qui e tocca Riprova.";
     self.navigationItem.rightBarButtonItems = nil;
-    NSString *url = [NSString stringWithFormat:@"https://www.instagram.com/%@/",self.name];
-    [self.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
-}
-
-- (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
-    decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
-    NSURL *url = action.request.URL;
-    BOOL allowed = [url.scheme isEqual:@"https"] && ([url.host isEqual:@"instagram.com"] ||
-        [url.host hasSuffix:@".instagram.com"]);
-    handler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
-}
-- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (error.code != NSURLErrorCancelled) [self finish:@"Apertura di Instagram fallita"];
-}
-- (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self webView:web didFailProvisionalNavigation:navigation withError:error];
-}
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
-    [self finish:@"Pagina chiusa da iOS"];
-}
-- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
-    if (self.running) { [self finish:@"Pagina cambiata"]; return; }
-    if (![web.URL.host isEqual:@"www.instagram.com"] ||
-        ![web.URL.lastPathComponent.lowercaseString isEqual:self.name]) {
-        [self finish:@"Accedi a Instagram e tocca Riprova"];
-        return;
-    }
-    self.navigationItem.rightBarButtonItems = nil;
-    self.running = YES;
-    web.userInteractionEnabled = NO;
+    [self.spinner startAnimating];
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     config.HTTPShouldSetCookies = NO;
     config.HTTPCookieStorage = nil;
     config.URLCredentialStorage = nil;
     self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    // Pure, bundled parser. No browser, JS network APIs or native objects exposed.
+    self.context = [JSContext new];
+    JSValue *parser = [self.context evaluateScript:[NSString stringWithUTF8String:SCIEngine]];
+    self.iterator = [parser callWithArguments:@[self.name,self.profileID]];
     [self showStatus:@"Lettura del profilo…"];
-    [self next:YES];
+    [self advance:nil];
 }
 
-- (void)next:(BOOL)first {
-    NSInteger token = self.run;
-    NSString *script = @"try { const r=await globalThis.iterator.next(); return r.done ? {done:true} : r } catch(e) { return {stop:e.message} }";
-    if (first) {
-        NSString *setup = [NSString stringWithFormat:@"globalThis.iterator = %s(name, async path => {"
-            "if(location.origin !== 'https://www.instagram.com') throw Error('Pagina non valida');"
-            "await new Promise(r=>setTimeout(r,900));"
-            "const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),30000);"
-            "try { const response=await fetch('/api/v1/'+path,{signal:controller.signal,"
-            "headers:{'X-IG-App-ID':'936619743392459'},credentials:'same-origin'});"
-            "if(response.status===429) throw Object.assign(Error('Limite Instagram. Riprova più tardi.'),{fatal:true});"
-            "if([401,403].includes(response.status)||response.redirected) throw Object.assign(Error('Verifica l’accesso a Instagram'),{fatal:true});"
-            "if(!response.ok) throw Error('HTTP '+response.status);"
-            "const data=await response.json();"
-            "if(data.status==='fail') throw Object.assign(Error('Richiesta rifiutata da Instagram'),{fatal:true});"
-            "return data; } finally {clearTimeout(timer)} });\n",SCIEngine];
-        script = [setup stringByAppendingString:script];
+- (void)advance:(NSDictionary *)reply {
+    if (!self.network || ![SCIIdentifier(SCIField(self.network,@"currentUserPK")) isEqual:self.accountID]) {
+        [self finish:@"Sessione cambiata. Riapri il profilo."];
+        return;
     }
-    __weak SCIProfileArchive *weakSelf = self;
-    [self.web callAsyncJavaScript:script arguments:@{@"name":self.name} inFrame:nil
-        inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
-        SCIProfileArchive *owner = weakSelf;
-        if (!owner || owner.run != token) return;
-        if (error || ![result isKindOfClass:NSDictionary.class]) {
-            [owner finish:@"Errore di lettura. Controlla l’accesso web."];
-        } else if (result[@"stop"]) {
-            [owner finish:result[@"stop"]];
-        } else if ([result[@"done"] boolValue]) {
-            [owner finish:owner.failed ? [@"Parziale • " stringByAppendingString:owner.issue] : @"Download terminato"];
-        } else {
-            [owner process:result[@"value"]];
-        }
-    }];
+    if (!self.iterator || self.context.exception) { [self finish:@"Errore del lettore profilo"]; return; }
+    JSValue *step = [self.iterator invokeMethod:@"next" withArguments:reply ? @[reply] : @[]];
+    if (self.context.exception) { [self finish:@"Impossibile verificare il profilo Instagram"]; return; }
+    if ([step[@"done"] toBool]) {
+        [self finish:self.failed ? [@"Parziale • " stringByAppendingString:self.issue] : @"Download terminato"];
+        return;
+    }
+    NSDictionary *entry = [step[@"value"] toDictionary];
+    if (!entry) { [self finish:@"Risposta inattesa"]; return; }
+    if (entry[@"request"]) {
+        NSInteger token = self.run;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            if (self.run == token) [self requestPage:entry[@"request"]];
+        });
+    } else [self process:entry];
+}
+
+- (void)nextFile {
+    NSInteger token = self.run;
+    dispatch_async(dispatch_get_main_queue(),^{ if (self.run == token) [self advance:nil]; });
+}
+
+- (void)requestPage:(NSString *)path {
+    id network = self.network;
+    Class cls = NSClassFromString(@"IGURLRequest");
+    id policy = network ? objc_getAssociatedObject(network,&SCIPolicyKey) : nil;
+    if (!network || !policy || !cls || ![network respondsToSelector:@selector(currentUserPK)] ||
+        ![SCIIdentifier([network currentUserPK]) isEqual:self.accountID]) {
+        [self finish:@"Sessione non disponibile. Riapri il profilo dopo aver aggiornato il feed."];
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[@"https://i.instagram.com/api/v1/" stringByAppendingString:path]];
+    if (![url.host isEqual:@"i.instagram.com"] || ![url.path hasPrefix:@"/api/v1/"]) {
+        [self finish:@"Percorso non valido"]; return;
+    }
+    NSInteger token = ++self.run;
+    __weak SCIProfileArchive *weakOwner = self;
+    void (^complete)(id,BOOL) = ^(id result, BOOL success) {
+        dispatch_async(dispatch_get_main_queue(),^{
+            SCIProfileArchive *owner = weakOwner;
+            if (!owner || owner.run != token) return;
+            owner.run++;
+            owner.pending = nil;
+            if (!success) {
+                [owner finish:@"Richiesta Instagram fallita. Controlla rete e accesso."];
+                return;
+            }
+            id data = [result isKindOfClass:NSData.class] ? result : SCIField(result,@"data");
+            id page = [data isKindOfClass:NSData.class] ?
+                [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : result;
+            if (![page isKindOfClass:NSDictionary.class] || [page[@"status"] isEqual:@"fail"]) {
+                [owner finish:@"Risposta Instagram non disponibile"]; return;
+            }
+            // Keep large numeric Instagram IDs exact across the JSCore bridge.
+            NSMutableDictionary *payload = [page mutableCopy];
+            if ([page[@"user"] isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *user = [page[@"user"] mutableCopy];
+                NSString *pk = SCIIdentifier(user[@"pk_id"] ?: user[@"pk"] ?: user[@"id"]);
+                if (pk) user[@"pk_id"] = pk;
+                payload[@"user"] = user;
+            }
+            [owner advance:payload];
+        });
+    };
+    @try {
+        NSObject *base = [[cls alloc] initWithURL:url module:@"profile"];
+        if (![base respondsToSelector:@selector(HTTPMethod)]) { [self finish:@"Richiesta incompatibile"]; return; }
+        id request = [[cls alloc] initWithURL:url HTTPMethod:[base HTTPMethod] module:@"profile" forceIGAPIHeaders:YES];
+        if (!request) { [self finish:@"Richiesta non disponibile"]; return; }
+        self.pending = [network startRequest:request policy:[policy copy] completionQueue:dispatch_get_main_queue()
+            cacheHandler:nil successHandler:^(id response){complete(response,YES);}
+            failureHandler:^(id error){complete(nil,NO);}];
+    } @catch (NSException *exception) {
+        [self finish:@"Versione di Instagram incompatibile"]; return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        SCIProfileArchive *owner = weakOwner;
+        if (owner && owner.run == token) [owner finish:@"Tempo di risposta scaduto"];
+    });
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
@@ -222,13 +282,13 @@ static BOOL SCIMediaURL(NSURL *url) {
     self.failed++;
     self.issue = reason;
     [self showStatus:reason];
-    [self next:NO];
+    [self nextFile];
 }
 
 - (void)process:(NSDictionary *)entry {
     if (entry[@"info"]) {
         [self showStatus:entry[@"info"]];
-        [self next:NO];
+        [self nextFile];
         return;
     }
     if (entry[@"error"]) { [self recordError:entry[@"error"]]; return; }
@@ -255,7 +315,7 @@ static BOOL SCIMediaURL(NSURL *url) {
         if ([fm fileExistsAtPath:[base URLByAppendingPathExtension:ext].path]) {
             self.skipped++;
             [self showStatus:@"Verifica file esistenti…"];
-            [self next:NO];
+            [self nextFile];
             return;
         }
     }
@@ -283,7 +343,7 @@ static BOOL SCIMediaURL(NSURL *url) {
         }
         self.saved++;
         [self showStatus:@"Download in corso • lascia aperta questa schermata"];
-        [self next:NO];
+        [self nextFile];
     }] resume];
 }
 @end
@@ -301,7 +361,26 @@ static NSString *SCIProfileName(UIViewController *controller) {
 
 static void SCIOpenArchive(UIViewController *source, NSString *name) {
     if (!source || !SCIValidName(name)) return;
+    id user = SCIField(source,@"user");
+    id session = SCIField(source,@"userSession");
+    SCINetworkRef *ref = session ? objc_getAssociatedObject(session,&SCINetworkKey) : nil;
+    NSString *pk = SCIIdentifier(SCIField(user,@"pk")) ?: SCIIdentifier(SCIField(user,@"userId"));
+    if (!pk && [user respondsToSelector:@selector(toUserDict)]) {
+        NSDictionary *dict = [user toUserDict];
+        if ([dict isKindOfClass:NSDictionary.class]) pk = SCIIdentifier(dict[@"pk"] ?: dict[@"id"]);
+    }
+    NSString *account = SCIIdentifier(SCIField(session,@"pk"));
+    if (!pk || !ref.network || !account) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Profilo non disponibile"
+            message:@"Aggiorna il feed e riapri il profilo." preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [source presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     SCIProfileArchive *archive = [SCIProfileArchive new];
+    archive.network = ref.network;
+    archive.profileID = pk;
+    archive.accountID = account;
     archive.name = name.lowercaseString;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:archive];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -364,5 +443,26 @@ static void SCIAddArchiveButton(UIViewController *controller) {
     if (@available(iOS 14.0, *)) {
         SCIAddArchiveButton((UIViewController *)self);
     }
+}
+%end
+
+%hook IGScopedNetworker
+- (void)configureOnceWithUserSession:(id)session {
+    %orig;
+    SCINetworkRef *ref = [SCINetworkRef new];
+    ref.network = self;
+    if (session) objc_setAssociatedObject(session,&SCINetworkKey,ref,OBJC_ASSOCIATION_RETAIN);
+}
+- (id)startAPIRequest:(id)request policy:(id)policy completionQueue:(id)queue cacheHandler:(id)cache bytesSentHandler:(id)sent firstByteFlushedHandler:(id)first lastByteAckedHandler:(id)last parsingHandler:(id)parse successHandler:(id)success failureHandler:(id)failure {
+    SCIObservePolicy(self,policy);
+    return %orig;
+}
+- (id)startAPIRequest:(id)request policy:(id)policy successHandler:(id)success failureHandler:(id)failure {
+    SCIObservePolicy(self,policy);
+    return %orig;
+}
+- (id)startAPIRequest:(id)request policy:(id)policy completionQueue:(id)queue cacheHandler:(id)cache parsingHandler:(id)parse successHandler:(id)success failureHandler:(id)failure {
+    SCIObservePolicy(self,policy);
+    return %orig;
 }
 %end
